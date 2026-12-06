@@ -1,32 +1,143 @@
 name: Check Spotx for the latest Spotify
+run-name: Check SpotX for Spotify ${{ inputs.version || 'latest' }}
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: Spotify version like 1.2.95 or 1.2.95.453, empty means latest
+        required: false
+        default: ''
+        type: string
 
 jobs:
-  build:
+  prepare:
     runs-on: windows-latest
-
+    outputs:
+      version: ${{ steps.select.outputs.version }}
+      installers: ${{ steps.select.outputs.installers }}
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
-      
-    - name: Run Spotx
+    - name: Select Windows installers
+      id: select
       shell: powershell
+      env:
+        SPOTIFY_VERSION: ${{ inputs.version }}
       run: |
-        $jsonUrl = "https://raw.githubusercontent.com/amd64fox/LoaderSpot/main/versions.json"
-        $resp = Invoke-RestMethod -Uri $jsonUrl
+        $requested = ([string]$env:SPOTIFY_VERSION).Trim()
+        if ($requested -and $requested -notmatch '^\d+\.\d+\.\d+(?:\.\d+)?$') {
+          throw "Invalid Spotify version: $requested"
+        }
 
-        # Get a link to the x86 installer for the first version
-        $firstVersion = $resp.PSObject.Properties.Name | Select-Object -First 1
-        $x64InstallerUrl = $resp.$firstVersion.links.win.x64
+        $jsonUrl = 'https://raw.githubusercontent.com/LoaderSpot/table/refs/heads/main/table/versions.json'
+        $manifest = Invoke-RestMethod -Uri $jsonUrl
+        $versions = $manifest.PSObject.Properties
+        if (-not $requested) {
+          $entry = $versions | Select-Object -First 1
+        }
+        elseif ($requested -match '^\d+\.\d+\.\d+$') {
+          $entry = $versions | Where-Object { $_.Name.StartsWith("$requested.") } |
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+        }
+        else {
+          $entry = $versions[$requested]
+        }
+        if (-not $entry) { throw "No matching Spotify version in $jsonUrl for '$requested'" }
 
-        # Regex to find the desired part of the link
-        $regex = [regex]::Match($x64InstallerUrl, "spotify_installer-(.+?)\.exe")
-        $version = $regex.Groups[1].Value
-        
-        # Incoming parameters
-        $parametrs = '-new_theme -v $version -sp-over -cache_limit 1000 -block_update_on -lyrics_stat spotify -urlform_goofy "https://docs.google.com/forms/formResponse" -idbox_goofy "9999999" -podcasts_off -adsections_off -lyrics_block'
-        
-        # Run Spotx
-        iex "& { $(iwr -useb 'https://raw.githubusercontent.com/SpotX-Official/spotx-official.github.io/main/run.ps1') } $parametrs" 
+        $version = $entry.Value.fullversion
+        if ($version -notmatch '^(\d+\.\d+\.\d+\.\d+)\.g[0-9a-f]+$' -or $Matches[1] -ne $entry.Name) {
+          throw "Invalid Spotify fullversion for $($entry.Name)"
+        }
+
+        $windows = $entry.Value.win
+        $installers = @(foreach ($arch in 'x86', 'x64', 'arm64') {
+          if ($arch -notin $windows.PSObject.Properties.Name) {
+            Write-Host "::notice::Skipping $arch for Spotify $version because no installer is listed"
+            continue
+          }
+          $asset = $windows.$arch
+          @{ arch = $arch; url = $asset.url; size = $asset.size }
+        })
+        "version=$version" | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        "installers=$(ConvertTo-Json -InputObject $installers -Compress)" | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+  build:
+    name: Check SpotX (${{ matrix.arch }})
+    needs: prepare
+    if: needs.prepare.outputs.installers != '[]'
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.installers) }}
+    steps:
+    - name: Run SpotX
+      id: spotx
+      shell: powershell
+      env:
+        SPOTIFY_VERSION: ${{ needs.prepare.outputs.version }}
+        SPOTIFY_ARCH: ${{ matrix.arch }}
+        INSTALLER_URL: ${{ matrix.url }}
+        INSTALLER_SIZE: ${{ matrix.size }}
+      run: |
+        $arch = $env:SPOTIFY_ARCH
+        $version = $env:SPOTIFY_VERSION
+        if (-not $env:INSTALLER_URL -or [long]$env:INSTALLER_SIZE -le 0) {
+          throw "Invalid $arch installer metadata for Spotify $version"
+        }
+
+        $parameters = @{
+          Verbose = $true
+          no_pause = $true
+          new_theme = $true
+          version = $version
+          confirm_spoti_recomended_over = $true
+          cache_limit = 1000
+          block_update_on = $true
+          lyrics_stat = "spotify"
+          urlform_goofy = "https://docs.google.com/forms/formResponse"
+          idbox_goofy = "9999999"
+          podcasts_off = $true
+          adsections_off = $true
+          lyrics_block = $true
+        }
+
+        if ($arch -eq 'arm64') {
+          $installerPath = Join-Path $env:RUNNER_TEMP 'SpotifySetup-arm64.exe'
+          Write-Host "Source: $env:INSTALLER_URL"
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            Write-Host "ARM64 installer download attempt $attempt/3"
+            curl.exe -q -L --fail-with-body --connect-timeout 15 --progress-bar -o $installerPath --url $env:INSTALLER_URL
+            if ($LASTEXITCODE -eq 0) {
+              $downloadedSize = (Get-Item -LiteralPath $installerPath).Length
+              if ($downloadedSize -eq [long]$env:INSTALLER_SIZE) { break }
+              Write-Warning "ARM64 installer size mismatch: expected $env:INSTALLER_SIZE, got $downloadedSize"
+            }
+            if ($attempt -eq 3) { throw 'ARM64 installer download failed after 3 attempts' }
+            Start-Sleep -Seconds 5
+          }
+
+          $unpackerUrl = 'https://raw.githubusercontent.com/SpotX-Official/Spotify-EXE-Unpacker/refs/heads/main/spotify_exe_unpacker.py'
+          $unpackerPath = Join-Path $env:RUNNER_TEMP 'spotify_exe_unpacker.py'
+          Invoke-WebRequest -UseBasicParsing -Uri $unpackerUrl -OutFile $unpackerPath
+
+          $parameters.SpotifyPath = Join-Path $env:RUNNER_TEMP 'Spotify-arm64'
+          $parameters.defender_exclusions_off = $true
+          python $unpackerPath $installerPath --output $parameters.SpotifyPath
+          if ($LASTEXITCODE -ne 0) { throw 'ARM64 installer extraction failed' }
+        }
+        else {
+          # On x64 Windows the x86 cutoff selects the native installer
+          $parameters.last_x86_full = if ($arch -eq 'x86') { $version } else { '0.0.0.0' }
+        }
+
+        $spotxUrl = "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/$env:GITHUB_SHA/run.ps1"
+        $spotxPath = Join-Path $env:RUNNER_TEMP 'spotx.ps1'
+        Invoke-WebRequest -UseBasicParsing -Uri $spotxUrl -OutFile $spotxPath
+        $spotxScript = [scriptblock]::Create((Get-Content -LiteralPath $spotxPath -Raw -Encoding UTF8))
+        & $spotxScript @parameters
+        'completed=true' | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+    - name: Report incomplete SpotX check
+      if: steps.spotx.outputs.completed != 'true'
+      shell: powershell
+      run: throw 'SpotX stopped before completing the check'
